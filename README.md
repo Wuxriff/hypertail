@@ -167,7 +167,12 @@ curl http://127.0.0.1:8081/healthz
 It reports the tsnet backend state and whether the exit node is bound and
 online, answering 200 or 503 with a reason. It only observes: reconnection and
 re-auth are tsnet's own job. The Dockerfile's `HEALTHCHECK` uses it to show
-`(healthy)`/`(unhealthy)` in `docker ps`; nothing is restarted automatically.
+`(healthy)`/`(unhealthy)` in `docker ps`.
+
+`compose.yaml` also sets the `autoheal=true` label, so a host running
+[autoheal](https://github.com/willfarrell/docker-autoheal) restarts the container
+after 10 failed checks in a row (about 5 minutes). Without autoheal nothing is
+restarted automatically.
 
 > **Networking note.** `tsnet` uses userspace WireGuard, so no `--cap-add` or
 > `/dev/net/tun` is required — only outbound network access for Tailscale to

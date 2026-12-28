@@ -18,3 +18,8 @@ services:
       - -state-dir=/var/lib/hypertail
       - -health-listen=0.0.0.0:8081
     restart: unless-stopped
+    labels:
+      - autoheal=true
+    healthcheck:
+      # tsnet can take ~3 min to settle after a restart; fewer retries would loop autoheal
+      retries: 10
