@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestRemoveHopByHopHeaders(t *testing.T) {
@@ -211,5 +212,74 @@ func TestExitDialerFailsClosed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func newDirectProxy(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(&forwardProxy{transport: &http.Transport{DialContext: (&net.Dialer{}).DialContext}})
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestConnectHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		req, _ := io.ReadAll(c)
+		c.Write(append([]byte("got "), req...))
+	}()
+
+	conn, err := net.Dial("tcp", newDirectProxy(t).Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: x\r\n\r\n", ln.Addr())
+	br := bufio.NewReader(conn)
+	if _, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("req"))
+	conn.(*net.TCPConn).CloseWrite()
+
+	got, err := io.ReadAll(br)
+	if err != nil || string(got) != "got req" {
+		t.Fatalf("reply = %q, err = %v, want %q", got, err, "got req")
+	}
+}
+
+func TestHTTPStreamsImmediately(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "first")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer up.Close()
+	defer close(release)
+
+	proxyURL, err := url.Parse(newDirectProxy(t).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }}}
+	resp, err := client.Get(up.URL)
+	if err != nil {
+		t.Fatalf("response held back until the upstream finished: %v", err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "first" {
+		t.Fatalf("first chunk = %q, err = %v", buf, err)
 	}
 }

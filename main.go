@@ -20,6 +20,8 @@ import (
 	"tailscale.com/tsnet"
 )
 
+const dialTimeout = 15 * time.Second
+
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8080", "Local address to listen on for proxy requests")
 	exitNode := flag.String("exit-node", "", "Tailscale exit node hostname or IP")
@@ -171,6 +173,9 @@ type exitDialer struct {
 }
 
 func (d *exitDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
 	if err := d.exitNodeSet(ctx); err != nil {
 		return nil, err
 	}
@@ -213,7 +218,21 @@ func (p *forwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	removeHopByHopHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	io.Copy(flushWriter{w, http.NewResponseController(w)}, resp.Body)
+}
+
+// flushWriter sends every chunk at once so streamed responses are not held back.
+type flushWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, f.rc.Flush()
 }
 
 func (p *forwardProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -240,19 +259,27 @@ func (p *forwardProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	done := make(chan struct{}, 2)
+	done := make(chan struct{})
 	// Copy from clientBuf (not clientConn) so any bytes the client pipelined
 	// after the CONNECT request are drained from the buffer before reading
 	// directly from the socket.
 	go func() {
-		io.Copy(targetConn, clientBuf)
-		done <- struct{}{}
+		defer close(done)
+		pipe(targetConn, clientConn, clientBuf)
 	}()
-	go func() {
-		io.Copy(clientConn, targetConn)
-		done <- struct{}{}
-	}()
+	pipe(clientConn, targetConn, targetConn)
 	<-done
+}
+
+// pipe copies r, which reads from src, into dst. On EOF it closes only dst's
+// write side so the other direction can finish; on error it closes both.
+func pipe(dst, src net.Conn, r io.Reader) {
+	_, err := io.Copy(dst, r)
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && cw.CloseWrite() == nil {
+		return
+	}
+	dst.Close()
+	src.Close()
 }
 
 func copyHeaders(dst, src http.Header) {
