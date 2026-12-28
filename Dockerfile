@@ -1,9 +1,12 @@
 # syntax=docker/dockerfile:1
 
 # ---- build stage ----
-FROM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 
 WORKDIR /src
+
+# The golang image pins GOTOOLCHAIN=local; a tailscale bump can require a newer Go.
+ENV GOTOOLCHAIN=auto
 
 # Target arch from buildx. CGO is disabled, so this cross-compiles natively
 # instead of emulating arm64 under QEMU.

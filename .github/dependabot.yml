@@ -1,17 +1,9 @@
 version: 2
 updates:
-  # Bumps tailscale.com in go.mod - each merge produces a new image via Actions.
+  # Only tailscale.com: every merged bump publishes a new image via Actions.
   - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
-
-  - package-ecosystem: docker
-    directory: /
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly
+    allow:
+      - dependency-name: tailscale.com

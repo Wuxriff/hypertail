@@ -113,7 +113,8 @@ git clone https://...      # so does this
 
 The image is built and published to GHCR by Actions (multi-arch: amd64 +
 arm64). Its version tracks the bundled `tailscale.com` module: Dependabot
-opens a PR bumping go.mod, and merging it triggers a new build. The deployed
+opens a PR bumping go.mod, Actions tests and builds it without publishing, then
+merges it and publishes the new image. The deployed
 container uses the `latest` tag, so Watchtower (or a manual `docker compose
 pull && docker compose up -d`) keeps it current.
 
