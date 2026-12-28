@@ -32,8 +32,8 @@ curl -x http://127.0.0.1:8080 https://example.com
 
 ## Architecture
 
-The entire program lives in `main.go` (~240 lines); `main_test.go` holds the tests.
-There are no internal packages. Two concerns make up the design:
+The entire program lives in `main.go`; `main_test.go` holds the tests.
+There are no internal packages. Three concerns make up the design:
 
 **1. tsnet bring-up and exit-node selection** (`main`, `setExitNode`)
 - `tsnet.Server` joins the tailnet, then `setExitNode` configures the embedded
@@ -45,15 +45,19 @@ There are no internal packages. Two concerns make up the design:
 
 **2. The forward proxy** (`forwardProxy`)
 - `ServeHTTP` dispatches `CONNECT` (HTTPS tunneling) vs. plain HTTP forwarding.
-- All outbound dials go through `srv.Dial` (the tsnet node) via the custom
-  `http.Transport.DialContext` — this is what forces traffic onto the exit
-  node's route. Preserve this wiring when touching transport setup.
+- All outbound dials go through `exitDialer`, which wraps `srv.Dial` (the tsnet
+  node). It must fail closed: `srv.Dial` silently uses the host network when the
+  exit node is gone. Preserve this wiring when touching transport setup.
 - `handleHTTP` strips hop-by-hop headers (per RFC 7230) both inbound and
   outbound and round-trips the request.
 - `handleConnect` hijacks the client connection and bidirectionally copies. It
   copies from the buffered reader (`clientBuf`), not the raw conn, to drain
   bytes the client may have pipelined after the `CONNECT` line — the e2e test
   `TestHandleConnect` specifically exercises this path.
+
+**3. Health** (`healthzHandler`, `tunnelProbe`)
+- autoheal restarts the container on repeated 503s, so 503 is reserved for faults
+  a restart can fix. An offline exit node stays 200 with status `degraded`.
 
 ## Testing notes
 

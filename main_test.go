@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"testing"
 	"time"
@@ -170,44 +171,60 @@ func TestHandleConnect(t *testing.T) {
 }
 
 // TestHealthzHandler covers the codes and payload Docker's HEALTHCHECK and
-// external monitoring rely on: 200 only while the backend is Running and the
-// exit node is online, 503 with a reason otherwise.
+// external monitoring rely on: 503 only for faults a restart can fix, 200 with
+// a "degraded" status while the exit node itself is offline.
 func TestHealthzHandler(t *testing.T) {
 	tests := []struct {
 		name       string
 		status     *ipnstate.Status
 		statusErr  error
+		tunnelErr  error
 		wantCode   int
+		wantStatus string
 		wantErrEq  string
 	}{
 		{
-			name:     "running with online exit node",
-			status:   runningStatus(true),
-			wantCode: http.StatusOK,
+			name:       "running with online exit node",
+			status:     runningStatus(true),
+			wantCode:   http.StatusOK,
+			wantStatus: "ok",
 		},
 		{
-			name:      "exit node offline",
-			status:    runningStatus(false),
-			wantCode:  http.StatusServiceUnavailable,
-			wantErrEq: "exit node is offline",
+			name:       "exit node offline",
+			status:     runningStatus(false),
+			tunnelErr:  errors.New("timeout"),
+			wantCode:   http.StatusOK,
+			wantStatus: "degraded",
+			wantErrEq:  "exit node is offline",
 		},
 		{
-			name:      "exit node not set",
-			status:    &ipnstate.Status{BackendState: ipn.Running.String()},
-			wantCode:  http.StatusServiceUnavailable,
-			wantErrEq: "exit node is not set",
+			name:       "tunnel dead while exit node is online",
+			status:     runningStatus(true),
+			tunnelErr:  errors.New("timeout"),
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantErrEq:  "tunnel probe: timeout",
 		},
 		{
-			name:      "backend not running",
-			status:    &ipnstate.Status{BackendState: ipn.NeedsLogin.String()},
-			wantCode:  http.StatusServiceUnavailable,
-			wantErrEq: `backend state is "NeedsLogin", want "Running"`,
+			name:       "exit node not set",
+			status:     &ipnstate.Status{BackendState: ipn.Running.String()},
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantErrEq:  "exit node is not set",
 		},
 		{
-			name:      "status call fails",
-			statusErr: errors.New("boom"),
-			wantCode:  http.StatusServiceUnavailable,
-			wantErrEq: "Status: boom",
+			name:       "backend not running",
+			status:     &ipnstate.Status{BackendState: ipn.NeedsLogin.String()},
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantErrEq:  `backend state is "NeedsLogin", want "Running"`,
+		},
+		{
+			name:       "status call fails",
+			statusErr:  errors.New("boom"),
+			wantCode:   http.StatusServiceUnavailable,
+			wantStatus: "unhealthy",
+			wantErrEq:  "Status: boom",
 		},
 	}
 
@@ -215,7 +232,7 @@ func TestHealthzHandler(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := healthzHandler(func(context.Context) (*ipnstate.Status, error) {
 				return tt.status, tt.statusErr
-			}, "exit-1", time.Now())
+			}, func() error { return tt.tunnelErr }, "exit-1", time.Now())
 
 			srv := httptest.NewServer(h)
 			defer srv.Close()
@@ -240,13 +257,11 @@ func TestHealthzHandler(t *testing.T) {
 			if tt.wantErrEq != "" && body["error"] != tt.wantErrEq {
 				t.Errorf("error = %v, want %q", body["error"], tt.wantErrEq)
 			}
-			if tt.wantCode == http.StatusOK {
-				if body["status"] != "ok" {
-					t.Errorf("status = %v, want ok", body["status"])
-				}
-				if body["exit_node_online"] != true {
-					t.Errorf("exit_node_online = %v, want true", body["exit_node_online"])
-				}
+			if body["status"] != tt.wantStatus {
+				t.Errorf("status = %v, want %v", body["status"], tt.wantStatus)
+			}
+			if tt.wantStatus == "ok" && body["exit_node_online"] != true {
+				t.Errorf("exit_node_online = %v, want true", body["exit_node_online"])
 			}
 		})
 	}
@@ -256,5 +271,139 @@ func runningStatus(exitOnline bool) *ipnstate.Status {
 	return &ipnstate.Status{
 		BackendState:   ipn.Running.String(),
 		ExitNodeStatus: &ipnstate.ExitNodeStatus{ID: "nodeid-1", Online: exitOnline},
+	}
+}
+
+func TestExitDialerFailsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nodeSet := func(context.Context) error { return nil }
+	tests := []struct {
+		name        string
+		nodeIP      string
+		exitNodeSet func(context.Context) error
+		wantDial    bool
+		wantErr     bool
+	}{
+		{"through the tailnet", "127.0.0.1", nodeSet, true, false},
+		{"from the host address", "100.64.0.1", nodeSet, true, true},
+		{"exit node gone", "127.0.0.1", func(context.Context) error { return errNoExitNode }, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var dialed net.Conn
+			d := &exitDialer{
+				dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+					dialed = c
+					return c, err
+				},
+				ips:         func() (netip.Addr, netip.Addr) { return netip.MustParseAddr(tt.nodeIP), netip.Addr{} },
+				exitNodeSet: tt.exitNodeSet,
+			}
+			conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if (dialed != nil) != tt.wantDial {
+				t.Fatalf("dialed = %v, want %v", dialed != nil, tt.wantDial)
+			}
+			if err == nil {
+				conn.Close()
+			} else if dialed != nil {
+				if _, err := dialed.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("bypassing connection left open: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestProbe(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+
+	if err := probe(context.Background(), http.DefaultClient, []string{down.URL, up.URL}); err != nil {
+		t.Errorf("one site up: %v", err)
+	}
+	if err := probe(context.Background(), http.DefaultClient, []string{down.URL}); err == nil {
+		t.Error("all sites down: want error")
+	}
+}
+
+func newDirectProxy(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(&forwardProxy{transport: &http.Transport{DialContext: (&net.Dialer{}).DialContext}})
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestConnectHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		req, _ := io.ReadAll(c)
+		c.Write(append([]byte("got "), req...))
+	}()
+
+	conn, err := net.Dial("tcp", newDirectProxy(t).Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: x\r\n\r\n", ln.Addr())
+	br := bufio.NewReader(conn)
+	if _, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("req"))
+	conn.(*net.TCPConn).CloseWrite()
+
+	got, err := io.ReadAll(br)
+	if err != nil || string(got) != "got req" {
+		t.Fatalf("reply = %q, err = %v, want %q", got, err, "got req")
+	}
+}
+
+func TestHTTPStreamsImmediately(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "first")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer up.Close()
+	defer close(release)
+
+	proxyURL, err := url.Parse(newDirectProxy(t).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }}}
+	resp, err := client.Get(up.URL)
+	if err != nil {
+		t.Fatalf("response held back until the upstream finished: %v", err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "first" {
+		t.Fatalf("first chunk = %q, err = %v", buf, err)
 	}
 }

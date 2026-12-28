@@ -35,11 +35,10 @@ VOLUME /var/lib/hypertail
 
 # Proxy port (bound to 0.0.0.0 below so it is reachable from the host).
 EXPOSE 8080
-# Passive tailnet status endpoint, enabled with -health-listen.
+# Status endpoint, enabled with -health-listen.
 EXPOSE 8081
 
-# Indication only: marks the container healthy/unhealthy in `docker ps`.
-# Nothing restarts the container on unhealthy; tsnet reconnects on its own.
+# Docker itself does not restart unhealthy containers; compose.yaml opts in to autoheal.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
   CMD wget -q -O /dev/null http://127.0.0.1:8081/healthz || exit 1
 

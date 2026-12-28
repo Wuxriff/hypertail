@@ -20,6 +20,9 @@ services:
     restart: unless-stopped
     labels:
       - autoheal=true
+    # json-file logs land on the SD card; the Pi keeps its journal in RAM
+    logging:
+      driver: journald
     healthcheck:
       # tsnet can take ~3 min to settle after a restart; fewer retries would loop autoheal
       retries: 10

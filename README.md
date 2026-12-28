@@ -159,15 +159,25 @@ change the listen port inside the container.
 ### Health
 
 Run with `-health-listen=0.0.0.0:8081` (as `compose.yaml` does) and the
-container serves a passive status endpoint:
+container serves a status endpoint:
 
 ```sh
 curl http://127.0.0.1:8081/healthz
 ```
 
-It reports the tsnet backend state and whether the exit node is bound and
-online, answering 200 or 503 with a reason. It only observes: reconnection and
-re-auth are tsnet's own job. The Dockerfile's `HEALTHCHECK` uses it to show
+Every 30 seconds a small request goes through the exit node, so a hung tunnel is
+noticed even while Tailscale reports everything as connected.
+
+| `status` | Code | Meaning |
+|---|---|---|
+| `ok` | 200 | Traffic flows through the exit node |
+| `degraded` | 200 | The exit node is offline; a restart here would not help |
+| `unhealthy` | 503 | Backend not running, exit node not set, or the tunnel is dead |
+
+If the exit node disappears from the tailnet, the proxy refuses connections
+instead of sending them from the host's own address.
+
+The Dockerfile's `HEALTHCHECK` uses the endpoint to show
 `(healthy)`/`(unhealthy)` in `docker ps`.
 
 `compose.yaml` also sets the `autoheal=true` label, so a host running
