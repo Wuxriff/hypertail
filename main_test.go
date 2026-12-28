@@ -341,7 +341,10 @@ func TestProbe(t *testing.T) {
 
 func newDirectProxy(t *testing.T) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewServer(&forwardProxy{transport: &http.Transport{DialContext: (&net.Dialer{}).DialContext}})
+	srv := httptest.NewServer(&forwardProxy{
+		transport:        &http.Transport{DialContext: (&net.Dialer{}).DialContext},
+		halfCloseTimeout: 500 * time.Millisecond,
+	})
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -406,4 +409,86 @@ func TestHTTPStreamsImmediately(t *testing.T) {
 	if _, err := io.ReadFull(resp.Body, buf); err != nil || string(buf) != "first" {
 		t.Fatalf("first chunk = %q, err = %v", buf, err)
 	}
+}
+
+// halfClosedTunnel opens a tunnel to a target running serve and closes the
+// client's sending side.
+func halfClosedTunnel(t *testing.T, serve func(net.Conn)) *bufio.Reader {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		io.Copy(io.Discard, c)
+		serve(c)
+	}()
+
+	conn, err := net.Dial("tcp", newDirectProxy(t).Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: x\r\n\r\n", ln.Addr())
+	br := bufio.NewReader(conn)
+	if _, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect}); err != nil {
+		t.Fatal(err)
+	}
+	conn.(*net.TCPConn).CloseWrite()
+	return br
+}
+
+func TestHalfClosedTunnelIsClosedWhenIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	br := halfClosedTunnel(t, func(net.Conn) { <-release })
+
+	_, err := br.ReadByte()
+	var ne net.Error
+	if err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+		t.Fatalf("err = %v, want the proxy to close the idle tunnel", err)
+	}
+}
+
+func TestHalfClosedTunnelStaysOpenWhileActive(t *testing.T) {
+	br := halfClosedTunnel(t, func(c net.Conn) {
+		for range 10 {
+			time.Sleep(100 * time.Millisecond)
+			c.Write([]byte("x"))
+		}
+	})
+
+	got, err := io.ReadAll(br)
+	if err != nil || len(got) != 10 {
+		t.Fatalf("got %d bytes, err = %v, want 10 bytes sent over longer than the idle timeout", len(got), err)
+	}
+}
+
+func TestHTTPSendsHeadersBeforeBody(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer up.Close()
+	defer close(release)
+
+	proxyURL, err := url.Parse(newDirectProxy(t).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }}}
+	resp, err := client.Get(up.URL)
+	if err != nil {
+		t.Fatalf("headers held back until the first body byte: %v", err)
+	}
+	resp.Body.Close()
 }

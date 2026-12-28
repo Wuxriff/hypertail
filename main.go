@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,9 +25,10 @@ import (
 )
 
 const (
-	dialTimeout   = 15 * time.Second
-	probeInterval = 30 * time.Second
-	probeTimeout  = 10 * time.Second
+	dialTimeout      = 15 * time.Second
+	halfCloseTimeout = 60 * time.Second
+	probeInterval    = 30 * time.Second
+	probeTimeout     = 10 * time.Second
 )
 
 // Either one answering proves the tunnel works, so one site's outage is not ours.
@@ -122,7 +124,7 @@ func main() {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	proxy := &forwardProxy{transport: transport}
+	proxy := &forwardProxy{transport: transport, halfCloseTimeout: halfCloseTimeout}
 
 	httpSrv := &http.Server{
 		Addr:    *listen,
@@ -195,6 +197,11 @@ var errNoExitNode = errors.New("exit node is not set")
 // exitDialer dials through the tailnet and refuses connections that would leave
 // from the host's own address: tsnet falls back to the host network when no
 // peer routes the destination, e.g. after the exit node is removed.
+//
+// If the exit node disappears between the exitNodeSet check and the dial, the
+// destination still sees a TCP handshake from the host's address before the
+// connection is closed. No payload is sent. Closing that window would require
+// dialing netstack directly instead of using srv.Dial.
 type exitDialer struct {
 	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
 	ips         func() (ip4, ip6 netip.Addr)
@@ -330,6 +337,9 @@ func healthzHandler(status func(context.Context) (*ipnstate.Status, error), tunn
 
 type forwardProxy struct {
 	transport *http.Transport
+	// halfCloseTimeout is how long a tunnel may stay idle once one side has
+	// finished sending.
+	halfCloseTimeout time.Duration
 }
 
 func (p *forwardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -354,7 +364,9 @@ func (p *forwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	removeHopByHopHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	io.Copy(flushWriter{w, http.NewResponseController(w)}, resp.Body)
+	rc := http.NewResponseController(w)
+	rc.Flush() // the upstream may send headers long before any body
+	io.Copy(flushWriter{w, rc}, resp.Body)
 }
 
 // flushWriter sends every chunk at once so streamed responses are not held back.
@@ -395,28 +407,55 @@ func (p *forwardProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	t := &tunnel{idleTimeout: p.halfCloseTimeout}
 	done := make(chan struct{})
 	// Copy from clientBuf (not clientConn) so any bytes the client pipelined
 	// after the CONNECT request are drained from the buffer before reading
 	// directly from the socket.
 	go func() {
 		defer close(done)
-		pipe(targetConn, clientConn, clientBuf)
+		t.pipe(targetConn, clientConn, clientBuf)
 	}()
-	pipe(clientConn, targetConn, targetConn)
+	t.pipe(clientConn, targetConn, targetConn)
 	<-done
+}
+
+// tunnel relays both directions of a CONNECT. Once one direction has finished,
+// the other must keep moving data or it is closed after idleTimeout.
+type tunnel struct {
+	idleTimeout time.Duration
+	halfClosed  atomic.Bool
 }
 
 // pipe copies r, which reads from src, into dst. On EOF it closes only dst's
 // write side so the other direction can finish; on error it closes both.
-func pipe(dst, src net.Conn, r io.Reader) {
-	_, err := io.Copy(dst, r)
+func (t *tunnel) pipe(dst, src net.Conn, r io.Reader) {
+	_, err := io.Copy(dst, readerFunc(func(p []byte) (int, error) {
+		n, err := r.Read(p)
+		if t.halfClosed.Load() {
+			t.extend(src, dst)
+		}
+		return n, err
+	}))
 	if cw, ok := dst.(interface{ CloseWrite() error }); ok && err == nil && cw.CloseWrite() == nil {
+		t.halfClosed.Store(true)
+		t.extend(dst, src)
 		return
 	}
 	dst.Close()
 	src.Close()
 }
+
+// extend gives the direction that reads from and writes to another idleTimeout.
+func (t *tunnel) extend(from, to net.Conn) {
+	deadline := time.Now().Add(t.idleTimeout)
+	from.SetReadDeadline(deadline)
+	to.SetWriteDeadline(deadline)
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func copyHeaders(dst, src http.Header) {
 	for k, vs := range src {
