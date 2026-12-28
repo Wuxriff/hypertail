@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"testing"
 )
@@ -159,5 +162,54 @@ func TestHandleConnect(t *testing.T) {
 	}
 	if string(buf) != "pong" {
 		t.Errorf("tunnel echo = %q, want pong", buf)
+	}
+}
+
+func TestExitDialerFailsClosed(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	nodeSet := func(context.Context) error { return nil }
+	tests := []struct {
+		name        string
+		nodeIP      string
+		exitNodeSet func(context.Context) error
+		wantDial    bool
+		wantErr     bool
+	}{
+		{"through the tailnet", "127.0.0.1", nodeSet, true, false},
+		{"from the host address", "100.64.0.1", nodeSet, true, true},
+		{"exit node gone", "127.0.0.1", func(context.Context) error { return errNoExitNode }, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var dialed net.Conn
+			d := &exitDialer{
+				dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+					dialed = c
+					return c, err
+				},
+				ips:         func() (netip.Addr, netip.Addr) { return netip.MustParseAddr(tt.nodeIP), netip.Addr{} },
+				exitNodeSet: tt.exitNodeSet,
+			}
+			conn, err := d.DialContext(context.Background(), "tcp", ln.Addr().String())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if (dialed != nil) != tt.wantDial {
+				t.Fatalf("dialed = %v, want %v", dialed != nil, tt.wantDial)
+			}
+			if err == nil {
+				conn.Close()
+			} else if dialed != nil {
+				if _, err := dialed.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+					t.Errorf("bypassing connection left open: %v", err)
+				}
+			}
+		})
 	}
 }

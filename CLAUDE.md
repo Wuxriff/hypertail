@@ -45,9 +45,9 @@ There are no internal packages. Two concerns make up the design:
 
 **2. The forward proxy** (`forwardProxy`)
 - `ServeHTTP` dispatches `CONNECT` (HTTPS tunneling) vs. plain HTTP forwarding.
-- All outbound dials go through `srv.Dial` (the tsnet node) via the custom
-  `http.Transport.DialContext` — this is what forces traffic onto the exit
-  node's route. Preserve this wiring when touching transport setup.
+- All outbound dials go through `exitDialer`, which wraps `srv.Dial` (the tsnet
+  node). It must fail closed: `srv.Dial` silently uses the host network when the
+  exit node is gone. Preserve this wiring when touching transport setup.
 - `handleHTTP` strips hop-by-hop headers (per RFC 7230) both inbound and
   outbound and round-trips the request.
 - `handleConnect` hijacks the client connection and bidirectionally copies. It

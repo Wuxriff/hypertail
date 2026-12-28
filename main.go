@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -66,10 +68,23 @@ func main() {
 	}
 	log.Printf("Exit node set to %q", *exitNode)
 
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return srv.Dial(ctx, network, addr)
+	dialer := &exitDialer{
+		dial: srv.Dial,
+		ips:  srv.TailscaleIPs,
+		exitNodeSet: func(ctx context.Context) error {
+			st, err := lc.StatusWithoutPeers(ctx)
+			if err != nil {
+				return fmt.Errorf("Status: %w", err)
+			}
+			if st.ExitNodeStatus == nil {
+				return errNoExitNode
+			}
+			return nil
 		},
+	}
+
+	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -142,6 +157,34 @@ func setExitNode(ctx context.Context, lc *local.Client, exitNodeSel string) erro
 	}
 
 	return nil
+}
+
+var errNoExitNode = errors.New("exit node is not set")
+
+// exitDialer dials through the tailnet and refuses connections that would leave
+// from the host's own address: tsnet falls back to the host network when no
+// peer routes the destination, e.g. after the exit node is removed.
+type exitDialer struct {
+	dial        func(ctx context.Context, network, addr string) (net.Conn, error)
+	ips         func() (ip4, ip6 netip.Addr)
+	exitNodeSet func(context.Context) error
+}
+
+func (d *exitDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if err := d.exitNodeSet(ctx); err != nil {
+		return nil, err
+	}
+	conn, err := d.dial(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	local, err := netip.ParseAddrPort(conn.LocalAddr().String())
+	ip4, ip6 := d.ips()
+	if ip := local.Addr().Unmap(); err != nil || (ip != ip4 && ip != ip6) {
+		conn.Close()
+		return nil, fmt.Errorf("refusing %s: connection bypasses the exit node", addr)
+	}
+	return conn, nil
 }
 
 type forwardProxy struct {
